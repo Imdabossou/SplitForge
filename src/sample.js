@@ -24,11 +24,15 @@ const Sample = (() => {
     const flat = [], holeIdx = [];
     ccw.forEach(p => flat.push(...p));
     for (const hl of cws) { holeIdx.push(flat.length / 2); hl.forEach(p => flat.push(...p)); }
-    const t = earcut(flat, holeIdx);
+    const t = Split.triangulate(flat, holeIdx);
+    // All triangles wind the same way, so the total area tells the direction; slivers on
+    // straight lines are too thin to judge one by one.
+    const P = i => [flat[i * 2], flat[i * 2 + 1]];
+    let total = 0;
+    for (let k = 0; k < t.length; k += 3) total += signedArea([P(t[k]), P(t[k + 1]), P(t[k + 2])]);
     for (let k = 0; k < t.length; k += 3) {
-      const P = i => [flat[i * 2], flat[i * 2 + 1]];
       let [a, b, c] = [P(t[k]), P(t[k + 1]), P(t[k + 2])];
-      if (signedArea([a, b, c]) < 0) [b, c] = [c, b];
+      if (total < 0) [b, c] = [c, b];
       tri([...a, h], [...b, h], [...c, h]);
       tri([...a, 0], [...c, 0], [...b, 0]);
     }

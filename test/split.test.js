@@ -52,10 +52,12 @@ function run(positions, opts) {
   return { mesh, res: Split.split(mesh, o) };
 }
 
-function assertSolid(soup, label) {
+// touching: allow edges where two closed bodies meet.
+function assertSolid(soup, label, { touching = false } = {}) {
   const m = Split.prepare(soup);
   assert.equal(m.edges.open, 0, `${label}: open edges`);
   assert.equal(m.edges.bad, 0, `${label}: non-manifold / flipped edges`);
+  if (!touching) assert.equal(m.edges.touching, 0, `${label}: edges shared by more than two faces`);
   assert.ok(Split.volume(soup) > 0, `${label}: volume should be positive`);
 }
 
@@ -317,5 +319,58 @@ test('a body partly inside a bigger one still gets connectors', () => {
   for (const [x, y] of [[60, 0], [-60, 0], [0, 60], [0, -60]]) {
     const { res } = run(join(box(80, 80, 70), moved(box(50, 50, 60), x, y, 5)), { axis: 'z', pattern: 'center' });
     assert.equal(new Set(res.connectors.map(c => c.island)).size, 2, `${x}, ${y}`);
+  }
+});
+
+// Cuts on every axis; both parts must be closed, and the volumes must add up to `volume`.
+function assertSplits(soup, volume, label) {
+  for (const axis of ['x', 'y', 'z']) for (const t of [0.35, 0.5]) for (const type of ['none', 'peg']) {
+    const { mesh, res } = run(soup, { axis, t, type });
+    near(mesh.volume, volume, volume * 1e-4, `${label}: volume`);
+    const name = `${label} ${axis}@${t} ${type}`;
+    assertSolid(res.pos, `${name} pos`, { touching: true }); assertSolid(res.neg, `${name} neg`, { touching: true });
+    assert.equal(res.section.open, 0, name);
+    if (type === 'none') near(Split.volume(res.pos) + Split.volume(res.neg), volume, volume * 1e-3, `${name}: volume`);
+  }
+}
+
+test('bodies touching at edges and faces', () => {
+  const a = box(40, 40, 60);
+  assertSplits(join(a, moved(a, 40, 40, 0)), 2 * 96000, 'edge');
+  assertSplits(join(a, moved(a, 40, 0, 0)), 2 * 96000, 'face');
+  assertSplits(join(a, moved(a, 0, 0, 60)), 2 * 96000, 'stacked');
+  const checker = [[0, 0], [2, 0], [1, 1], [0, 2], [2, 2]].map(([i, j]) => moved(a, i * 40, j * 40, 0));
+  assertSplits(join(...checker), 5 * 96000, 'checkerboard');
+  assert.ok(Split.prepare(join(...checker)).edges.watertight);
+});
+
+test('inside-out bodies beside normal ones', () => {
+  const a = box(60, 60, 60), hole = moved(box(20, 20, 30), 0, 0, 10);
+  const solid = 216000, cavity = 12000;
+  assertSplits(join(a, insideOut(moved(a, 80, 0, 0))), 2 * solid, 'side by side');
+  assertSplits(join(a, insideOut(moved(a, 60, 0, 0))), 2 * solid, 'touching');
+  assertSplits(join(insideOut(a), moved(a, 0, 60, 0), insideOut(moved(a, 60, 0, 0))), 3 * solid, 'three touching');
+  assertSplits(join(a, insideOut(moved(a, 0, 0, 60))), 2 * solid, 'stacked');
+  assertSplits(join(a, insideOut(moved(box(30, 30, 50), 40, 3, 2))), solid + 45000, 'overlapping');
+  // Cavities stay cavities: one in a normal body, one in an inside-out body.
+  assertSplits(join(a, insideOut(hole), insideOut(join(moved(a, 80, 0, 0), insideOut(moved(hole, 80, 0, 0))))), 2 * (solid - cavity), 'cavities');
+  assert.equal(Split.prepare(join(a, insideOut(hole))).flipped, false);
+  // An open shell elsewhere in the file doesn't stop the others from being put right.
+  const m = Split.prepare(join(insideOut(a), moved(a, 80, 0, 0).slice(9)));
+  assert.ok(m.flipped); assert.equal(m.edges.open, 3);
+});
+
+test('rows of aligned holes: no cracks in the cut faces', () => {
+  const square = (x, y, s) => [[x, y], [x + s, y], [x + s, y + s], [x, y + s]];
+  for (const n of [2, 3, 7]) {
+    const L = n * 12 + 6, holes = [];
+    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) holes.push(square(i * 12 + 6, j * 12 + 6, 6));
+    const grille = Sample.extrude(square(0, 0, L), holes, 40);
+    assertSolid(grille, `grille ${n}`);
+    for (const axis of ['x', 'y', 'z']) for (const type of ['none', 'peg', 'dowel']) {
+      const { mesh, res } = run(grille, { axis, t: 0.45, type, pattern: 'grid', grid: 3, diameter: 3, margin: 0.5 });
+      assertSolid(res.pos, `grille ${n} ${axis} ${type} pos`); assertSolid(res.neg, `grille ${n} ${axis} ${type} neg`);
+      if (type === 'none') near(Split.volume(res.pos) + Split.volume(res.neg), mesh.volume, mesh.volume * 1e-3, 'volume');
+    }
   }
 });

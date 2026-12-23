@@ -53,8 +53,8 @@ const Split = (() => {
   // ---------- mesh preparation ----------
 
   // Welds coincident vertices (0.1 µm grid), drops degenerate triangles and reports
-  // whether the result is a closed, consistently oriented surface. A closed mesh that is
-  // inside out (negative volume) is turned the right way round.
+  // whether the result is a closed, consistently oriented surface. Bodies that are inside
+  // out are turned the right way round.
   function prepare(positions) {
     const { verts: v, ids } = weld(positions);
     const t = new Uint32Array(ids.length);
@@ -72,17 +72,66 @@ const Split = (() => {
     }
     const size = [0, 1, 2].map(k => max[k] - min[k]);
     const center = [0, 1, 2].map(k => (max[k] + min[k]) / 2);
-    const edges = edgeReport(tris);
-    let vol = volumeIndexed(v, tris);
-    const flipped = edges.watertight && vol < 0;
-    if (flipped) {
-      for (let i = 0; i < n; i += 3) { const b = tris[i + 1]; tris[i + 1] = tris[i + 2]; tris[i + 2] = b; }
-      vol = -vol;
-    }
-    return {
-      verts: v, tris, vertCount: v.length / 3, triCount: n / 3,
-      bounds: { min, max, size, center }, edges, volume: vol, flipped,
+    const { edges, shell, closed } = analyse(tris, v);
+    const mesh = {
+      verts: v, tris, shell, vertCount: v.length / 3, triCount: n / 3,
+      bounds: { min, max, size, center }, edges,
     };
+    mesh.flipped = orientShells(mesh, closed);
+    mesh.volume = volumeIndexed(v, tris);
+    return mesh;
+  }
+
+  // Turns inside-out bodies the right way round and returns whether there were any. An
+  // inward-facing shell inside another body is a cavity and stays as it is, unless the
+  // body around it is inside out too.
+  function orientShells(mesh, closed) {
+    const { verts, tris, shell } = mesh, count = closed.length;
+    const vol = new Float64Array(count), size = new Uint32Array(count);
+    for (let t = 0; t < shell.length; t++) {
+      vol[shell[t]] += tetra(verts, tris[t * 3] * 3, tris[t * 3 + 1] * 3, tris[t * 3 + 2] * 3) / 6;
+      size[shell[t]]++;
+    }
+    const inward = vol.map((x, i) => closed[i] && x < 0 ? 1 : 0);
+    if (!inward.includes(1)) return false;
+    const around = count > 1 ? outermostShells(mesh, vol, size) : [0];
+    let flipped = false;
+    for (let t = 0; t < shell.length; t++) {
+      if (!inward[around[shell[t]]]) continue;
+      const b = tris[t * 3 + 1]; tris[t * 3 + 1] = tris[t * 3 + 2]; tris[t * 3 + 2] = b;
+      flipped = true;
+    }
+    return flipped;
+  }
+
+  // For each shell, the biggest shell that contains it, or itself. Counts crossings along
+  // +Z from points spread over the shell; nearly all of them must be inside.
+  function outermostShells(mesh, vol, size) {
+    const { verts, tris, shell } = mesh, g = rayGrid(mesh, 'z'), count = size.length;
+    const members = Array.from(size, () => []), seen = new Uint32Array(count);
+    for (let t = 0; t < shell.length; t++) {
+      const s = shell[t], step = Math.ceil(size[s] / 24);
+      if (seen[s]++ % step === 0) members[s].push(t);
+    }
+    return members.map((picked, s) => {
+      const hits = new Map();
+      for (const t of picked) {
+        // An uneven mix of the corners keeps the ray off the edges of tidy models.
+        const p = [0, 1, 2].map(k => 0.211 * verts[tris[t * 3] * 3 + k] + 0.327 * verts[tris[t * 3 + 1] * 3 + k] + 0.462 * verts[tris[t * 3 + 2] * 3 + k]);
+        const odd = new Set(), c = g.cell(p[1], g.v0, g.dv) * g.G + g.cell(p[0], g.u0, g.du);
+        for (let q = g.start[c]; q < g.start[c + 1]; q++) {
+          const o = shell[g.items[q] / 3];
+          if (o === s) continue;
+          const h = heightAt(verts, tris, g.items[q], 0, 1, 2, p[0], p[1]);
+          if (h > p[2] && !odd.delete(o)) odd.add(o);
+        }
+        for (const o of odd) hits.set(o, (hits.get(o) || 0) + 1);
+      }
+      let best = s;
+      for (const [o, n] of hits)
+        if (n >= picked.length * 0.95 && Math.abs(vol[o]) > Math.abs(vol[best])) best = o;
+      return best;
+    });
   }
 
   // Open-addressing hash tables on typed arrays: several times faster than Map on
@@ -121,36 +170,110 @@ const Split = (() => {
     return { verts: verts.slice(0, count * 3), ids };
   }
 
-  // open: edges used by one triangle; bad: edges shared by >2 triangles or by two
-  // triangles with the same direction (inconsistent winding).
-  function edgeReport(tris) {
-    const size = tableSize(tris.length), mask = size - 1;
+  // Edge check plus the separate shells of a mesh.
+  // open: edges used by one triangle; bad: edges used unequally in the two directions
+  // (inconsistent winding or stray faces); touching: edges where closed bodies meet, used
+  // more than once but equally in both directions.
+  // shell: shell number per triangle; bodies that only touch are separate shells.
+  // closed: per shell, whether it is closed.
+  function analyse(tris, verts) {
+    const size = tableSize(tris.length), mask = size - 1, T = tris.length / 3;
     const lo = new Uint32Array(size), hi = new Uint32Array(size);
     const fwd = new Uint32Array(size), rev = new Uint32Array(size);
-    for (let i = 0; i < tris.length; i += 3) for (let e = 0; e < 3; e++) {
-      const a = tris[i + e], b = tris[i + (e + 1) % 3], l = Math.min(a, b), m = Math.max(a, b);
+    const first = new Uint32Array(size), last = new Uint32Array(size);
+    const find = (l, m) => {
       let h = mix(mix(l) + m | 0) & mask;
       while (fwd[h] + rev[h] && (lo[h] !== l || hi[h] !== m)) h = (h + 1) & mask;
-      lo[h] = l; hi[h] = m;
+      return h;
+    };
+    for (let i = 0; i < tris.length; i += 3) for (let e = 0; e < 3; e++) {
+      const a = tris[i + e], b = tris[i + (e + 1) % 3], l = Math.min(a, b), m = Math.max(a, b);
+      const h = find(l, m);
+      if (fwd[h] + rev[h] === 0) { lo[h] = l; hi[h] = m; first[h] = i / 3; }
+      last[h] = i / 3;
       if (a < b) fwd[h]++; else rev[h]++;
     }
-    let open = 0, bad = 0;
+    const parent = new Uint32Array(T).map((_, t) => t);
+    const join = (s, t) => { parent[root(s)] = root(t); };
+    const root = t => {
+      while (parent[t] !== t) t = parent[t] = parent[parent[t]];
+      return t;
+    };
+    let open = 0, bad = 0, touching = 0;
     for (let h = 0; h < size; h++) {
       const f = fwd[h], r = rev[h];
-      if (f + r === 0 || (f === 1 && r === 1)) continue;
-      if (f + r === 1) open++; else bad++;
+      if (f + r === 2) join(first[h], last[h]);
+      if (f + r === 1) open++; else if (f !== r) bad++; else if (f > 1) touching++;
     }
-    return { open, bad, watertight: open === 0 && bad === 0 };
+    if (touching) {
+      // Files list bodies one after another, so a body ends wherever all edges so far are
+      // closed. Only bodies mixed within such a run have to be told apart by angle.
+      const balance = new Int32Array(size), meets = new Map();
+      let unbalanced = 0, run = 0;
+      for (let i = 0; i < tris.length; i += 3) {
+        for (let e = 0; e < 3; e++) {
+          const a = tris[i + e], b = tris[i + (e + 1) % 3], h = find(Math.min(a, b), Math.max(a, b));
+          const was = balance[h];
+          balance[h] += a < b ? 1 : -1;
+          unbalanced += (balance[h] !== 0) - (was !== 0);
+          if (fwd[h] < 2 || fwd[h] !== rev[h]) continue;
+          const key = run * size + h;
+          if (!meets.has(key)) meets.set(key, { h, fwd: [], rev: [] });
+          meets.get(key)[a < b ? 'fwd' : 'rev'].push({ t: i / 3, c: tris[i + (e + 2) % 3] });
+        }
+        if (!unbalanced) run++;
+      }
+      for (const m of meets.values())
+        for (const [r, f] of m.fwd.length > 1 ? pairFaces(verts, lo[m.h], hi[m.h], m) : [[m.rev[0].t, m.fwd[0].t]]) join(r, f);
+    }
+    const number = new Map(), shell = new Uint32Array(T);
+    for (let t = 0; t < T; t++) {
+      const r = root(t);
+      if (!number.has(r)) number.set(r, number.size);
+      shell[t] = number.get(r);
+    }
+    const closed = new Uint8Array(number.size).fill(1);
+    if (open + bad) for (let h = 0; h < size; h++)
+      if (fwd[h] !== rev[h]) closed[shell[first[h]]] = closed[shell[last[h]]] = 0;
+    return { edges: { open, bad, touching, watertight: open === 0 && bad === 0 }, shell, closed };
+  }
+
+  // Pairs up the faces of the bodies meeting at edge a-b. Going anticlockwise round the
+  // edge, solid material starts at a 'rev' face and ends at the next 'fwd' face.
+  function pairFaces(verts, a, b, { fwd, rev }) {
+    const P = i => [verts[i * 3], verts[i * 3 + 1], verts[i * 3 + 2]];
+    const cross = (p, q) => [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+    const dot = (p, q) => p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    const o = P(a), along = P(b).map((x, k) => x - o[k]), len = Math.hypot(...along), d = along.map(x => x / len);
+    const k = d.map(Math.abs).indexOf(Math.min(...d.map(Math.abs)));
+    const x = cross(d, [0, 1, 2].map(i => i === k ? 1 : 0)), y = cross(d, x);
+    const angle = ({ c }) => { const w = P(c).map((v, i) => v - o[i]); return Math.atan2(dot(w, y), dot(w, x)); };
+    const fa = fwd.map(angle), ra = rev.map(angle), pairs = [];
+    rev.forEach((r, i) => {
+      fwd.forEach((f, j) => {
+        const turn = Math.round((((fa[j] - ra[i]) / (2 * Math.PI)) % 1 + 1) % 1 * 1e5) % 1e5 || 1e5; // no turn = full turn
+        pairs.push({ i, j, turn });
+      });
+    });
+    pairs.sort((p, q) => p.turn - q.turn);
+    const usedR = new Set(), usedF = new Set(), out = [];
+    for (const { i, j } of pairs) {
+      if (usedR.has(i) || usedF.has(j)) continue;
+      usedR.add(i); usedF.add(j);
+      out.push([rev[i].t, fwd[j].t]);
+    }
+    return out;
+  }
+
+  function tetra(v, a, b, c) {
+    return v[a] * (v[b + 1] * v[c + 2] - v[b + 2] * v[c + 1])
+         - v[a + 1] * (v[b] * v[c + 2] - v[b + 2] * v[c])
+         + v[a + 2] * (v[b] * v[c + 1] - v[b + 1] * v[c]);
   }
 
   function volumeIndexed(v, t) {
     let vol = 0;
-    for (let i = 0; i < t.length; i += 3) {
-      const a = t[i] * 3, b = t[i + 1] * 3, c = t[i + 2] * 3;
-      vol += v[a] * (v[b + 1] * v[c + 2] - v[b + 2] * v[c + 1])
-           - v[a + 1] * (v[b] * v[c + 2] - v[b + 2] * v[c])
-           + v[a + 2] * (v[b] * v[c + 1] - v[b + 1] * v[c]);
-    }
+    for (let i = 0; i < t.length; i += 3) vol += tetra(v, t[i] * 3, t[i + 1] * 3, t[i + 2] * 3);
     return vol / 6;
   }
 
@@ -195,23 +318,26 @@ const Split = (() => {
     return (mesh._grids[axis] = { G, u0, v0, du, dv, start, items, cell });
   }
 
+  // Height along axis a where the line through (u, v) meets triangle t, or NaN.
+  function heightAt(verts, tris, t, ui, vi, a, u, v) {
+    const A = tris[t] * 3, B = tris[t + 1] * 3, C = tris[t + 2] * 3;
+    const au = verts[A + ui], av = verts[A + vi], bu = verts[B + ui], bv = verts[B + vi], cu = verts[C + ui], cv = verts[C + vi];
+    const det = (bv - cv) * (au - cu) + (cu - bu) * (av - cv);
+    if (Math.abs(det) < 1e-12) return NaN;
+    const l1 = ((bv - cv) * (u - cu) + (cu - bu) * (v - cv)) / det;
+    const l2 = ((cv - av) * (u - cu) + (au - cu) * (v - cv)) / det;
+    const l3 = 1 - l1 - l2;
+    if (l1 < -1e-9 || l2 < -1e-9 || l3 < -1e-9) return NaN;
+    return l1 * verts[A + a] + l2 * verts[B + a] + l3 * verts[C + a];
+  }
+
   // Distance from the cut plane to the first surface in direction dir (+1/-1) at (u, v).
   function materialDepth(mesh, axis, s, u, v, dir) {
     const g = rayGrid(mesh, axis), a = AXES[axis], [ui, vi] = PLANE[axis], { verts, tris } = mesh;
     const k = g.cell(v, g.v0, g.dv) * g.G + g.cell(u, g.u0, g.du);
     let best = Infinity;
     for (let q = g.start[k]; q < g.start[k + 1]; q++) {
-      const t = g.items[q];
-      const A = tris[t] * 3, B = tris[t + 1] * 3, C = tris[t + 2] * 3;
-      const au = verts[A + ui], av = verts[A + vi], bu = verts[B + ui], bv = verts[B + vi], cu = verts[C + ui], cv = verts[C + vi];
-      const det = (bv - cv) * (au - cu) + (cu - bu) * (av - cv);
-      if (Math.abs(det) < 1e-12) continue;
-      const l1 = ((bv - cv) * (u - cu) + (cu - bu) * (v - cv)) / det;
-      const l2 = ((cv - av) * (u - cu) + (au - cu) * (v - cv)) / det;
-      const l3 = 1 - l1 - l2;
-      if (l1 < -1e-9 || l2 < -1e-9 || l3 < -1e-9) continue;
-      const w = l1 * verts[A + a] + l2 * verts[B + a] + l3 * verts[C + a];
-      const d = (w - s) * dir;
+      const d = (heightAt(verts, tris, g.items[q], ui, vi, a, u, v) - s) * dir;
       if (d > 0 && d < best) best = d;
     }
     return best;
@@ -233,7 +359,7 @@ const Split = (() => {
   }
 
   function cutMesh(mesh, a, s) {
-    const { verts, tris, vertCount } = mesh;
+    const { verts, tris, shell, vertCount } = mesh;
     const pos = new Soup(), neg = new Soup();
     const pts = [], memo = new Map(), segs = [];
     const V = i => [verts[i * 3], verts[i * 3 + 1], verts[i * 3 + 2]];
@@ -267,33 +393,39 @@ const Split = (() => {
       lone.tri(V(A), pts[P], pts[Q]);
       pair.tri(pts[P], V(B), V(C));
       pair.tri(pts[P], V(C), pts[Q]);
-      segs.push(loneUp ? [Q, P] : [P, Q]);
+      segs.push(loneUp ? [Q, P, shell[t / 3]] : [P, Q, shell[t / 3]]);
     }
     return { pos, neg, pts, segs };
   }
 
-  // Chains cut segments into closed loops. Small gaps from non-manifold input are
-  // bridged; chains that can't be closed are counted and dropped.
+  // Chains cut segments into closed loops, one shell at a time so that bodies touching at
+  // an edge don't get mixed up. Small gaps from non-manifold input are bridged; chains
+  // that can't be closed are counted and dropped.
   function buildLoops(segs, pts, ui, vi, tol) {
-    const next = new Map();
-    for (const [f, t] of segs) {
+    const shells = new Map();
+    for (const [f, t, sh] of segs) {
       if (f === t) continue;
+      let next = shells.get(sh);
+      if (!next) shells.set(sh, (next = new Map()));
       let l = next.get(f);
       if (!l) next.set(f, (l = []));
       l.push(t);
     }
     const loops = [], chains = [];
-    for (const start of next.keys()) {
+    for (const next of shells.values()) for (const start of next.keys()) {
       while (next.get(start).length) {
-        const loop = [start];
-        let cur = next.get(start).pop();
-        while (cur !== start) {
-          loop.push(cur);
-          const l = next.get(cur);
+        // Walk on, taking out a loop each time the path comes back to a point on it.
+        const path = [start], at = new Map([[start, 0]]);
+        for (;;) {
+          const l = next.get(path[path.length - 1]);
           if (!l || !l.length) break;
-          cur = l.pop();
+          const id = l.pop(), k = at.get(id);
+          if (k === undefined) { at.set(id, path.length); path.push(id); continue; }
+          const loop = path.splice(k + 1);
+          for (const p of loop) at.delete(p);
+          loops.push([id, ...loop]);
         }
-        (cur === start ? loops : chains).push(loop);
+        if (path.length > 1) chains.push(path);
       }
     }
     const d2 = (p, q) => (p[ui] - q[ui]) ** 2 + (p[vi] - q[vi]) ** 2, tol2 = tol * tol;
@@ -550,6 +682,55 @@ const Split = (() => {
 
   // ---------- caps ----------
 
+  // Earcut, plus a repair. Earcut leaves out points that lie on a straight line between
+  // others (rows of aligned holes are full of them), which would leave cracks between the
+  // cap and the walls. Those points are put back by splitting the triangles beside them.
+  function triangulate(coords, holes) {
+    const t = earcut(coords, holes), n = coords.length / 2;
+    const uses = new Map(), key = (i, j) => i < j ? i * n + j : j * n + i;
+    for (let k = 0; k < t.length; k++) {
+      const e = key(t[k], t[k % 3 === 2 ? k - 2 : k + 1]);
+      uses.set(e, (uses.get(e) || 0) + 1);
+    }
+    const starts = [0, ...(holes || []), n], outline = new Set();
+    for (let l = 0; l + 1 < starts.length; l++)
+      for (let i = starts[l]; i < starts[l + 1]; i++) outline.add(key(i, i + 1 < starts[l + 1] ? i + 1 : starts[l]));
+    // Every edge should be shared by two triangles, or by one triangle and the outline.
+    const loose = [], ends = new Set();
+    const note = e => { ends.add(Math.floor(e / n)); ends.add(e % n); };
+    for (const [e, c] of uses) if (c + (outline.has(e) ? 1 : 0) !== 2) { loose.push(e); note(e); }
+    for (const e of outline) if (!uses.has(e)) note(e);
+    if (!loose.length) return t;
+    const X = i => coords[i * 2], Y = i => coords[i * 2 + 1], on = new Map();
+    for (const e of loose) {
+      const a = Math.floor(e / n), b = e % n, dx = X(b) - X(a), dy = Y(b) - Y(a), len = Math.hypot(dx, dy);
+      if (!len) continue;
+      const found = [];
+      for (const p of ends) {
+        if (p === a || p === b) continue;
+        const px = X(p) - X(a), py = Y(p) - Y(a), along = (px * dx + py * dy) / len;
+        if (along > 1e-7 && along < len - 1e-7 && Math.abs(px * dy - py * dx) / len < 1e-7) found.push([along, p]);
+      }
+      if (found.length) on.set(e, found.sort((p, q) => p[0] - q[0]).map(p => p[1]));
+    }
+    const side = (a, b) => {
+      const l = on.get(key(a, b)) || [];
+      return a < b ? l : l.slice().reverse();
+    };
+    const out = [], todo = [];
+    for (let k = 0; k < t.length; k += 3) {
+      const [a, b, c] = [t[k], t[k + 1], t[k + 2]];
+      todo.push([a, b, c, side(a, b), side(b, c), side(c, a)]);
+      while (todo.length) {
+        const [p, q, r, pq, qr, rp] = todo.pop();
+        if (pq.length) todo.push([pq[0], q, r, pq.slice(1), qr, []], [p, pq[0], r, [], [], rp]);
+        else if (qr.length || rp.length) todo.push([q, r, p, qr, rp, pq]);
+        else out.push(p, q, r);
+      }
+    }
+    return out;
+  }
+
   // Triangulates each island (with its holes and connector openings) and orients the
   // triangles so the cap faces away from its part.
   function cap(out, islands, pts, circles, f, normalSign) {
@@ -564,7 +745,7 @@ const Split = (() => {
       }
       // earcut winds all its triangles the same way, so orient the whole island from the
       // total area; per-triangle signs are noise on the slivers collinear points produce.
-      const t = earcut(coords, holes);
+      const t = triangulate(coords, holes);
       let total = 0;
       for (let k = 0; k < t.length; k += 3) {
         const [A, B, C] = [t[k], t[k + 1], t[k + 2]];
@@ -730,7 +911,7 @@ const Split = (() => {
   }
 
   return {
-    AXES, PLANE, prepare, split, edgeReport, volume, printRotation, placeOnBed, printSize, overhangs,
+    AXES, PLANE, prepare, split, triangulate, volume, printRotation, placeOnBed, printSize, overhangs,
     materialDepth, constants: { SEGMENTS, FLOOR, SOCKET_GAP, SNAP_INTERFERENCE },
   };
 })();

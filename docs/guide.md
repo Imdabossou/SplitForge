@@ -29,9 +29,9 @@ Connectors go inside the actual cut outline, clear of holes and edges, and each 
 - **Clearance** is the gap around each peg. 0.15–0.25 mm suits most FDM printers. Print a small test piece before committing to a big part.
 - If connectors are skipped, the cut is too thin for the socket. Use a shallower or narrower connector, a smaller edge margin, or move the cut.
 - **Dowel** mode lets both parts print cut face down, which gives the flattest mating surfaces.
-- The model should be watertight. SplitForge warns you if it isn't, because a mesh with holes can leave gaps in the cut face.
-- A model whose faces point inwards is turned the right way round when it loads.
-- Bodies that overlap in one STL are each cut and capped. Connectors stay out of the overlap, where the other body would fill the socket.
+- The model should be watertight. SplitForge warns you if it isn't, because a mesh with holes can leave gaps in the cut face. It also warns you when an exported part isn't watertight.
+- Bodies that are inside out are turned the right way round when the model loads.
+- Bodies that overlap or touch in one STL are each cut and capped. Connectors stay out of the overlap, where the other body would fill the socket.
 - The **Analysis** tab shows how big each part is on the print bed.
 - Light, dark and automatic themes are in the top bar.
 

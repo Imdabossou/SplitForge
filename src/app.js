@@ -73,14 +73,19 @@ const App = (() => {
 
   // ---------- loading ----------
 
-  function loadBuffer(buffer, name) {
+  let loadId = 0; // only the most recently chosen file may finish loading
+
+  function loadBuffer(buffer, name, id = ++loadId) {
+    if (id !== loadId) return;
     progress('Reading model…');
     // Let the overlay paint before the heavy synchronous work.
     setTimeout(() => {
+      if (id !== loadId) return;
       try {
         const positions = STL.parse(buffer);
         progress('Preparing mesh…');
         setTimeout(() => {
+          if (id !== loadId) return;
           try {
             state.mesh = Split.prepare(positions);
             state.name = name;
@@ -107,7 +112,12 @@ const App = (() => {
     if (!file) return;
     if (!/\.stl$/i.test(file.name)) { toast('Only .stl files are supported.', 'error'); return; }
     progress('Reading ' + file.name + '…');
-    file.arrayBuffer().then(buf => loadBuffer(buf, file.name), fail);
+    const id = ++loadId;
+    file.arrayBuffer().then(buf => loadBuffer(buf, file.name, id), err => {
+      if (id !== loadId) return;
+      fail(err);
+      progress(null);
+    });
   }
 
   function loadSample() {
@@ -120,7 +130,7 @@ const App = (() => {
     $('mi-name').textContent = state.name;
     const warn = m.edges.watertight ? '' :
       `<div class="warn">Not watertight (${m.edges.open} open, ${m.edges.bad} bad edges). Cuts may have gaps. Repair the mesh first for best results.</div>`;
-    const note = m.flipped ? '<div class="note">The faces of this model pointed inwards. SplitForge turned them the right way round.</div>' : '';
+    const note = m.flipped ? '<div class="note">This model was inside out, or part of it was. SplitForge turned those faces the right way round.</div>' : '';
     $('mi-stats').innerHTML =
       `${m.triCount.toLocaleString()} triangles<br>` +
       `${fmt(b.size[0])} × ${fmt(b.size[1])} × ${fmt(b.size[2])} mm<br>` +
@@ -319,6 +329,13 @@ const App = (() => {
     $('run-check').onclick = runMeshCheck;
   }
 
+  // Edge report of one part of the current result, worked out once.
+  function partEdges(side) {
+    const r = state.result;
+    r.edges = r.edges || {};
+    return r.edges[side] = r.edges[side] || Split.prepare(r[side]).edges;
+  }
+
   function runMeshCheck() {
     const r = state.result;
     $('mesh-check').textContent = 'Checking…';
@@ -326,7 +343,7 @@ const App = (() => {
       if (state.result !== r || !$('mesh-check')) return; // rebuilt in the meantime
       const names = SIDE_NAMES[r.axis];
       $('mesh-check').innerHTML = ['pos', 'neg'].map(side => {
-        const e = Split.prepare(r[side]).edges;
+        const e = partEdges(side);
         return `<div class="stat"><span>${cap(names[side])}</span>${e.watertight ? '<span class="good">watertight</span>' : `<span class="bad">${e.open} open, ${e.bad} bad edges</span>`}</div>`;
       }).join('');
     }, 20);
@@ -343,6 +360,13 @@ const App = (() => {
     else if (kind === 'pins') preview = Exporters.pins(st) || 'No pins: switch the connector type to Dowel.';
     else if (kind === 'all') preview = Exporters.all(st);
     else preview = Exporters.text(st, kind);
+    const sides = kind === 'all' ? ['pos', 'neg'] : kind === 'pos' || kind === 'neg' ? [kind] : [];
+    const broken = sides.filter(side => !partEdges(side).watertight).map(side => SIDE_NAMES[state.result.axis][side]);
+    if (broken.length) {
+      const msg = `The ${broken.join(' and ')} part${broken.length > 1 ? 's are' : ' is'} not watertight. Check ${broken.length > 1 ? 'them' : 'it'} in your slicer, or repair the original model and split it again.`;
+      preview = `Warning: ${msg}\n\n${preview}`;
+      toast(msg, 'error');
+    }
     $('export-preview').textContent = preview;
   }
 
