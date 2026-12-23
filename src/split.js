@@ -39,6 +39,15 @@ const Split = (() => {
     return inside;
   }
 
+  function onOutline(xy, x, y, tol) {
+    for (let i = 0, j = xy.length - 2; i < xy.length; j = i, i += 2) {
+      const dx = xy[i] - xy[j], dy = xy[i + 1] - xy[j + 1], l2 = dx * dx + dy * dy;
+      const t = l2 ? Math.max(0, Math.min(1, ((x - xy[j]) * dx + (y - xy[j + 1]) * dy) / l2)) : 0;
+      if (Math.hypot(xy[j] + t * dx - x, xy[j + 1] + t * dy - y) <= tol) return true;
+    }
+    return false;
+  }
+
   function inBox(b, x, y) { return x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]; }
 
   // ---------- mesh preparation ----------
@@ -322,6 +331,19 @@ const Split = (() => {
     return { loops: out, open: chains.length };
   }
 
+  // Whether loop L lies inside loop M. Bodies in one STL may overlap, so one vertex is not
+  // enough: vertices all round L must be inside, apart from any that touch M's outline.
+  function loopInside(L, M) {
+    const n = L.xy.length / 2, count = Math.min(n, 24);
+    let inside = 0;
+    for (let k = 0; k < count; k++) {
+      const i = Math.floor(k * n / count) * 2, x = L.xy[i], y = L.xy[i + 1];
+      if (inBox(M.box, x, y) && pointInPoly(M.xy, x, y)) inside++;
+      else if (!onOutline(M.xy, x, y, 1e-3)) return false;
+    }
+    return inside > 0;
+  }
+
   // Groups loops into islands (an outer boundary plus its holes). A loop inside another
   // is a hole if it runs the opposite way round, and a separate body if it runs the same
   // way (overlapping bodies in one STL), which gets its own cap.
@@ -330,12 +352,12 @@ const Split = (() => {
     const order = loops.map((_, i) => i).sort((i, j) => loops[j].area - loops[i].area);
     const isHoleOf = new Map(); // hole loop → outer loop it belongs to
     order.forEach((i, rank) => {
-      const L = loops[i], x = L.xy[0], y = L.xy[1];
+      const L = loops[i];
       // Walk the enclosing loops from the outside in; `open` holds the bodies we are in.
       const open = [];
       for (let k = 0; k < rank; k++) {
-        const j = order[k], M = loops[j];
-        if (!inBox(M.box, x, y) || !pointInPoly(M.xy, x, y)) continue;
+        const j = order[k];
+        if (!loopInside(L, loops[j])) continue;
         if (isHoleOf.has(j)) { const at = open.lastIndexOf(isHoleOf.get(j)); if (at >= 0) open.splice(at, 1); }
         else open.push(j);
       }

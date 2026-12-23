@@ -216,6 +216,10 @@ const App = (() => {
       state.result = null; // never export parts that don't match the settings
       showParts();
       $('sb-time').textContent = 'failed';
+      $('sb-conns').textContent = 0;
+      $('conn-notes').innerHTML = '';
+      $('conn-list').innerHTML = '<div class="empty-msg">The split failed. Try another position or connector.</div>';
+      if (!$('tab-analysis').hidden) renderAnalysis();
       toast('Split failed: ' + err.message, 'error');
       return;
     }
@@ -237,6 +241,7 @@ const App = (() => {
 
   // Hands the current result to the 3D view.
   function showParts() {
+    if (!state.mesh) return;
     const r = state.result;
     Renderer.setParts(r && r.pos, r && r.neg);
     if (r) Renderer.setSection(r.axis, r.s, r.section.outlines, r.connectors, r.profiles.reach);
@@ -291,7 +296,7 @@ const App = (() => {
   function renderAnalysis() {
     const el = $('analysis');
     const r = state.result;
-    if (!r) { el.innerHTML = '<div class="empty-msg">Load a model to analyse the split.</div>'; return; }
+    if (!r) { el.innerHTML = `<div class="empty-msg">${state.mesh ? 'The split failed, so there is nothing to analyse.' : 'Load a model to analyse the split.'}</div>`; return; }
     const names = SIDE_NAMES[r.axis];
     const holes = r.section.loops - r.section.islands;
     const row = (k, v) => `<div class="stat"><span>${k}</span><span>${v}</span></div>`;
@@ -331,7 +336,7 @@ const App = (() => {
 
   function doExport(kind) {
     if (pending) rebuild(); // a change made just before the click must be in the file
-    if (!state.result) { toast('Load a model first.', 'error'); return; }
+    if (!state.result) { toast(state.mesh ? 'The split failed, so there is nothing to export.' : 'Load a model first.', 'error'); return; }
     const st = { name: state.name, result: state.result, opts: state.opts, orient: state.orient, bounds: state.mesh.bounds };
     let preview;
     if (kind === 'pos' || kind === 'neg') preview = Exporters.stl(st, kind);

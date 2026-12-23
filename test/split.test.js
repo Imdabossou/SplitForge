@@ -301,3 +301,21 @@ test('OpenSCAD export quotes awkward file names', () => {
   assert.ok(scad.includes('model = "a \\"b\\" \\\\ c d.stl";'), scad.slice(0, 300));
   assert.ok(scad.startsWith('// SplitForge — parametric split of a "b" \\ c d.stl\n'));
 });
+
+test('a handle poking through the wall of a hollow body', () => {
+  // The handle covers part of the cavity outline, whichever vertex that outline starts at.
+  const cup = join(box(80, 70, 70), insideOut(moved(box(50, 40, 50), 0, 0, 10)));
+  for (const [x, y] of [[25, 20], [-25, 20], [25, -20], [-25, -20], [25, 0], [0, 20]]) {
+    const { res } = run(join(cup, moved(box(30, 12, 40), x, y, 15)), { axis: 'z', type: 'none' });
+    assert.deepEqual([res.section.islands, res.section.loops], [2, 3], `handle at ${x}, ${y}`);
+    assertSolid(res.pos, `handle ${x},${y} pos`); assertSolid(res.neg, `handle ${x},${y} neg`);
+    near(res.section.area, 80 * 70 - 50 * 40 + 30 * 12, 1, 'area');
+  }
+});
+
+test('a body partly inside a bigger one still gets connectors', () => {
+  for (const [x, y] of [[60, 0], [-60, 0], [0, 60], [0, -60]]) {
+    const { res } = run(join(box(80, 80, 70), moved(box(50, 50, 60), x, y, 5)), { axis: 'z', pattern: 'center' });
+    assert.equal(new Set(res.connectors.map(c => c.island)).size, 2, `${x}, ${y}`);
+  }
+});

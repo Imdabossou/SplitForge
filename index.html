@@ -127,7 +127,7 @@ input[type=number] { width: 84px; padding: 4px 6px; border: 1px solid var(--bord
 #statusbar b { color: var(--text2); font-weight: 500; }
 #empty-state { position: absolute; inset: 0 0 24px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; text-align: center; padding: 24px; color: var(--text2); line-height: 1.7; }
 #no-view { position: absolute; inset: 0 0 24px; display: flex; align-items: center; justify-content: center; padding: 24px; text-align: center; font-size: 12px; color: var(--text2); background: var(--vp-bg); }
-#empty-state { background: var(--vp-bg); }
+#no-view:not([hidden]) + #empty-state { background: var(--vp-bg); }
 #empty-state h2 { font-family: var(--font-display); font-size: 22px; font-weight: 700; color: var(--text); letter-spacing: -0.02em; }
 #empty-state p { max-width: 380px; font-size: 12px; }
 body.dragging #viewport::after { content: 'Drop STL to load'; position: absolute; inset: 8px; border: 2px dashed var(--accent); border-radius: 8px; display: flex; align-items: center; justify-content: center; font-family: var(--font-display); font-size: 20px; color: var(--accent); background: var(--overlay); pointer-events: none; }
