@@ -72,14 +72,86 @@ const Split = (() => {
     }
     const size = [0, 1, 2].map(k => max[k] - min[k]);
     const center = [0, 1, 2].map(k => (max[k] + min[k]) / 2);
-    const { edges, shell, closed } = analyse(tris, v);
-    const mesh = {
-      verts: v, tris, shell, vertCount: v.length / 3, triCount: n / 3,
-      bounds: { min, max, size, center }, edges,
-    };
-    mesh.flipped = orientShells(mesh, closed);
-    mesh.volume = volumeIndexed(v, tris);
+    const mesh = { verts: v, tris, vertCount: v.length / 3, triCount: n / 3, bounds: { min, max, size, center } };
+    const tangled = orient(mesh);
+    if (!tangled.at.length) return mesh;
+    // Touching bodies the file order couldn't separate: some may be inside out. Use the
+    // orientation found by ray casting if it gives a closed model with at least as much
+    // material (less would mean it mistook overlapping bodies for hollow ones). If faces
+    // were turned already, the shells were found with the wrong angles: find them again.
+    const facing = faceOutwards(mesh, tangled) || (mesh.flipped && tris.slice());
+    if (facing) {
+      const other = { ...mesh, tris: facing };
+      orient(other);
+      if (other.edges.watertight && other.volume >= mesh.volume * (1 - 1e-6)) return Object.assign(other, { flipped: true });
+    }
     return mesh;
+  }
+
+  // Finds the shells of a mesh and orients them. Returns where bodies had to
+  // be told apart by angle.
+  function orient(mesh) {
+    const { edges, shell, closed, tangled } = analyse(mesh.tris, mesh.verts);
+    Object.assign(mesh, { edges, shell });
+    mesh.flipped = orientShells(mesh, closed);
+    mesh.volume = volumeIndexed(mesh.verts, mesh.tris);
+    return tangled;
+  }
+
+  // Turns the faces around tangled edges away from the solid side, whatever the file says.
+  // Works per patch: faces joined by ordinary edges, which already agree with each other.
+  // The side of an exposed face is found by counting crossings along the axis it looks
+  // along most. A patch that lies entirely against another body faces the opposite way
+  // to what it lies against. Returns new triangles, or null if nothing had to turn.
+  function faceOutwards(mesh, { at, patch }) {
+    const { verts, tris, vertCount, triCount } = mesh;
+    const parent = new Uint32Array(vertCount).map((_, i) => i);
+    const root = i => {
+      while (parent[i] !== i) i = parent[i] = parent[parent[i]];
+      return i;
+    };
+    for (let i = 0; i < tris.length; i += 3) for (let e = 1; e < 3; e++) parent[root(tris[i])] = root(tris[i + e]);
+    const groups = new Set(at.map(root)), group = t => root(tris[t * 3]);
+    const votes = new Map(); // patch → votes for keeping its winding
+    const against = new Map(); // patch → [is it wound like the face it lies on?, that face's patch]
+    for (let t = 0; t < triCount; t++) {
+      const g = group(t);
+      if (!groups.has(g)) continue;
+      const [A, B, C] = [0, 1, 2].map(k => tris[t * 3 + k] * 3), n = normalOf(verts, tris, t);
+      const a = [0, 1, 2].reduce((m, k) => Math.abs(n[k]) > Math.abs(n[m]) ? k : m, 0);
+      const axis = 'xyz'[a], [ui, vi] = PLANE[axis], grid = rayGrid(mesh, axis);
+      let keep = 0, touches = 0, other = -1;
+      for (const w of [[0.211, 0.327, 0.462], [0.443, 0.219, 0.338], [0.317, 0.471, 0.212]]) {
+        const [u, v, h] = [ui, vi, a].map(k => w[0] * verts[A + k] + w[1] * verts[B + k] + w[2] * verts[C + k]);
+        const c = grid.cell(v, grid.v0, grid.dv) * grid.G + grid.cell(u, grid.u0, grid.du);
+        let crossings = 0, touching = -1;
+        for (let q = grid.start[c]; q < grid.start[c + 1]; q++) {
+          const o = grid.items[q] / 3;
+          if (o === t || group(o) !== g) continue;
+          const d = heightAt(verts, tris, o * 3, ui, vi, a, u, v) - h;
+          if (Math.abs(d) < 1e-4) touching = o; else if (d > 0) crossings++;
+        }
+        if (touching >= 0) { touches++; other = touching; }
+        keep += (n[a] > 0) === (crossings % 2 === 0) ? 1 : -1;
+      }
+      const p = patch[t];
+      if (touches < 2) votes.set(p, (votes.get(p) || 0) + keep);
+      else if (!against.has(p)) against.set(p, [normalOf(verts, tris, other)[a] > 0 === n[a] > 0, patch[other]]);
+    }
+    const turned = new Map([...votes].map(([p, v]) => [p, v < 0]));
+    for (const [p, [alike, o]] of against)
+      if (!turned.has(p)) turned.set(p, turned.has(o) ? alike !== turned.get(o) : false);
+    if (![...turned.values()].includes(true)) return null;
+    const out = tris.slice();
+    for (let t = 0; t < triCount; t++)
+      if (turned.get(patch[t])) { out[t * 3 + 1] = tris[t * 3 + 2]; out[t * 3 + 2] = tris[t * 3 + 1]; }
+    return out;
+  }
+
+  function normalOf(verts, tris, t) {
+    const [A, B, C] = [0, 1, 2].map(k => tris[t * 3 + k] * 3);
+    const [ax, ay, az] = [0, 1, 2].map(k => verts[B + k] - verts[A + k]), [bx, by, bz] = [0, 1, 2].map(k => verts[C + k] - verts[A + k]);
+    return [ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx];
   }
 
   // Turns inside-out bodies the right way round and returns whether there were any. An
@@ -175,7 +247,8 @@ const Split = (() => {
   // (inconsistent winding or stray faces); touching: edges where closed bodies meet, used
   // more than once but equally in both directions.
   // shell: shell number per triangle; bodies that only touch are separate shells.
-  // closed: per shell, whether it is closed.
+  // closed: per shell, whether it is closed. tangled: a vertex of each edge that
+  // needed angles, and the patches of faces joined by ordinary edges.
   function analyse(tris, verts) {
     const size = tableSize(tris.length), mask = size - 1, T = tris.length / 3;
     const lo = new Uint32Array(size), hi = new Uint32Array(size);
@@ -200,6 +273,7 @@ const Split = (() => {
       return t;
     };
     let open = 0, bad = 0, touching = 0;
+    const tangled = { at: [], patch: null };
     for (let h = 0; h < size; h++) {
       const f = fwd[h], r = rev[h];
       if (f + r === 2) join(first[h], last[h]);
@@ -208,23 +282,19 @@ const Split = (() => {
     if (touching) {
       // Files list bodies one after another, so a body ends wherever all edges so far are
       // closed. Only bodies mixed within such a run have to be told apart by angle.
-      const balance = new Int32Array(size), meets = new Map();
-      let unbalanced = 0, run = 0;
-      for (let i = 0; i < tris.length; i += 3) {
-        for (let e = 0; e < 3; e++) {
-          const a = tris[i + e], b = tris[i + (e + 1) % 3], h = find(Math.min(a, b), Math.max(a, b));
-          const was = balance[h];
-          balance[h] += a < b ? 1 : -1;
-          unbalanced += (balance[h] !== 0) - (was !== 0);
-          if (fwd[h] < 2 || fwd[h] !== rev[h]) continue;
-          const key = run * size + h;
-          if (!meets.has(key)) meets.set(key, { h, fwd: [], rev: [] });
-          meets.get(key)[a < b ? 'fwd' : 'rev'].push({ t: i / 3, c: tris[i + (e + 2) % 3] });
-        }
-        if (!unbalanced) run++;
+      const run = bodyRuns(tris, verts, size, find), meets = new Map();
+      for (let i = 0; i < tris.length; i += 3) for (let e = 0; e < 3; e++) {
+        const a = tris[i + e], b = tris[i + (e + 1) % 3], h = find(Math.min(a, b), Math.max(a, b));
+        if (fwd[h] < 2 || fwd[h] !== rev[h]) continue;
+        const key = run[i / 3] * size + h;
+        if (!meets.has(key)) meets.set(key, { h, fwd: [], rev: [] });
+        meets.get(key)[a < b ? 'fwd' : 'rev'].push({ t: i / 3, c: tris[i + (e + 2) % 3] });
       }
-      for (const m of meets.values())
+      tangled.patch = parent.map((_, t) => root(t));
+      for (const m of meets.values()) {
+        if (m.fwd.length > 1) tangled.at.push(lo[m.h]);
         for (const [r, f] of m.fwd.length > 1 ? pairFaces(verts, lo[m.h], hi[m.h], m) : [[m.rev[0].t, m.fwd[0].t]]) join(r, f);
+      }
     }
     const number = new Map(), shell = new Uint32Array(T);
     for (let t = 0; t < T; t++) {
@@ -235,7 +305,30 @@ const Split = (() => {
     const closed = new Uint8Array(number.size).fill(1);
     if (open + bad) for (let h = 0; h < size; h++)
       if (fwd[h] !== rev[h]) closed[shell[first[h]]] = closed[shell[last[h]]] = 0;
-    return { edges: { open, bad, touching, watertight: open === 0 && bad === 0 }, shell, closed };
+    return { edges: { open, bad, touching, watertight: open === 0 && bad === 0 }, shell, closed, tangled };
+  }
+
+  // Numbers the runs of triangles that are closed by themselves. A run without volume is
+  // just the two sides of a shared wall, which means the triangles aren't in body order;
+  // then everything counts as one run.
+  function bodyRuns(tris, verts, size, find) {
+    const run = new Uint32Array(tris.length / 3), balance = new Int32Array(size);
+    let unbalanced = 0, n = 0, vol = 0, total = 0;
+    for (let i = 0; i < tris.length; i += 3) {
+      for (let e = 0; e < 3; e++) {
+        const a = tris[i + e], b = tris[i + (e + 1) % 3], h = find(Math.min(a, b), Math.max(a, b));
+        const was = balance[h];
+        balance[h] += a < b ? 1 : -1;
+        unbalanced += (balance[h] !== 0) - (was !== 0);
+      }
+      run[i / 3] = n;
+      const v = tetra(verts, tris[i] * 3, tris[i + 1] * 3, tris[i + 2] * 3);
+      vol += v; total += Math.abs(v);
+      if (unbalanced) continue;
+      if (Math.abs(vol) <= total * 1e-9) return run.fill(0);
+      n++; vol = 0; total = 0;
+    }
+    return run;
   }
 
   // Pairs up the faces of the bodies meeting at edge a-b. Going anticlockwise round the

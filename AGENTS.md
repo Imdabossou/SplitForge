@@ -23,7 +23,7 @@ Static browser tool that cuts an STL on an axis plane, caps both faces and adds 
 - Pegs go on the "neg" (bottom) part by default. Print orientation puts peg parts cut face up and everything else cut face down.
 - Placement works per island (each separate piece of the cut). A connector is skipped if there's no room for the socket depth plus a 0.8 mm floor.
 - A loop inside another is a hole only if it winds the opposite way. The same way round means an overlapping body, which gets its own cap.
-- Each body (shell) in an STL is oriented and outlined on its own, so touching and inside-out bodies work. Bodies are told apart by file order first, then by angle round a shared edge. Mixed inside-out bodies that share whole faces in a file with shuffled triangles are ambiguous and not handled; the export warns.
+- Each body (shell) in an STL is oriented and outlined on its own, so touching and inside-out bodies work. Bodies are told apart by file order first, then by angle round a shared edge. If angles were needed, `faceOutwards` also tries ray casting, for inside-out bodies touching normal ones in a file with shuffled triangles.
 - Every exported part must be watertight. The tests check this with a welded edge check; don't weaken it.
 
 ## Traps

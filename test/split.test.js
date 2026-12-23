@@ -374,3 +374,21 @@ test('rows of aligned holes: no cracks in the cut faces', () => {
     }
   }
 });
+
+test('touching normal and inside-out bodies with the triangles shuffled', () => {
+  let seed = 7;
+  const random = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+  const cube = box(20, 20, 20);
+  for (let round = 0; round < 25; round++) {
+    const bodies = [];
+    for (let x = 0; x < 3; x++) for (let y = 0; y < 3; y++) for (let z = 0; z < 2; z++) {
+      if (bodies.length && random() < 0.45) continue;
+      const b = moved(cube, x * 20, y * 20, z * 20);
+      bodies.push(random() < 0.4 ? insideOut(b) : b);
+    }
+    const soup = join(...bodies), tris = [];
+    for (let i = 0; i < soup.length; i += 9) tris.push(soup.slice(i, i + 9));
+    for (let i = tris.length - 1; i > 0; i--) { const j = Math.floor(random() * (i + 1)); [tris[i], tris[j]] = [tris[j], tris[i]]; }
+    assertSplits(join(...tris), bodies.length * 8000, `round ${round}`);
+  }
+});
