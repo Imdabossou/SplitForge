@@ -61,7 +61,7 @@ const Exporters = (() => {
     setTimeout(() => URL.revokeObjectURL(url), 2000);
   }
 
-  const baseName = st => (st.name || 'model').replace(/\.stl$/i, '').replace(/[^\w.-]+/g, '_') || 'model';
+  const baseName = st => (st.name || 'model').replace(/\.stl$/i, '').replace(/[^\p{L}\p{M}\p{N}_.-]+/gu, '_') || 'model';
   const fileFor = (st, side) => `${baseName(st)}_${SIDE_NAMES[st.result.axis][side]}.stl`;
 
   function partSoup(st, side) {
@@ -84,7 +84,7 @@ const Exporters = (() => {
     const name = fileFor(st, side), soup = partSoup(st, side);
     download(new Blob([STL.encodeBinary(soup, `SplitForge ${SIDE_NAMES[st.result.axis][side]} part`)], { type: 'model/stl' }), name);
     return `${name}\nBinary STL, ${(soup.length / 9).toLocaleString()} triangles` +
-      (st.orient ? '\nOriented for printing (cut face on the bed).' : '\nOriginal model coordinates.');
+      (st.orient ? `\nOriented for printing (cut face ${st.result.kinds[side] === 'stud' ? 'up' : 'on the bed'}).` : '\nOriginal model coordinates.');
   }
 
   function pins(st) {
@@ -145,11 +145,12 @@ const Exporters = (() => {
     const poly = prof => `[[0, -0.01], ${prof.map(([rad, h], i) => `[${f(rad)}, ${f(i === 0 ? h - 0.01 : h)}]`).join(', ')}]`;
     const ex = [0, 0, 0]; ex[a] = 1;
     const names = SIDE_NAMES[r.axis];
-    return `// SplitForge — parametric split of ${st.name || 'model.stl'}
+    const model = (st.name || 'model.stl').replace(/[\r\n]+/g, ' ');
+    return `// SplitForge — parametric split of ${model}
 // Put this file next to the original STL. Units: mm.
 // part = "${names.pos}" / "${names.neg}" / "both"${r.pins ? ' / "pins"' : ''}
 
-model = "${(st.name || 'model.stl').replace(/"/g, '')}";
+model = "${model.replace(/[\\"]/g, '\\$&')}";
 part = "both";
 explode = 10;
 $fn = 48;
@@ -165,7 +166,7 @@ ${part('pos')}
 
 ${part('neg')}
 ${r.pins ? `
-module pins() for (i = [0 : ${r.connectors.length - 1}]) translate([i * ${f(r.profiles.r * 2 + 3)}, 0, 0])
+module pins() for (i = [0 : ${r.connectors.length - 1}]) translate([(i % 6) * ${f(r.profiles.r * 2 + 3)}, floor(i / 6) * ${f(r.profiles.r * 2 + 3)}, 0])
   cylinder(r = ${f(r.profiles.r)}, h = ${f(st.opts.depth * 2)});
 ` : ''}
 if (part == "${names.pos}") part_pos();
@@ -181,7 +182,7 @@ else { translate(${pt(ex)} * explode) part_pos(); part_neg(); }
     return s;
   }
 
-  return { SIDE_NAMES, stl, pins, all, text, zip, crc32 };
+  return { SIDE_NAMES, stl, pins, all, text, scad, zip, crc32 };
 })();
 
 if (typeof module !== 'undefined') module.exports = Exporters;

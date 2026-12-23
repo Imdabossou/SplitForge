@@ -14,7 +14,7 @@ const App = (() => {
   const state = {
     mesh: null, name: null, result: null,
     axis: 'z', type: 'peg', pattern: 'corners', studSide: 'neg', display: 'solid',
-    overhangs: false, orient: true, lastBuildMs: 0,
+    overhangs: false, orient: true, lastBuildMs: 0, cutMm: '',
   };
   let timer = null;
 
@@ -120,10 +120,11 @@ const App = (() => {
     $('mi-name').textContent = state.name;
     const warn = m.edges.watertight ? '' :
       `<div class="warn">Not watertight (${m.edges.open} open, ${m.edges.bad} bad edges). Cuts may have gaps. Repair the mesh first for best results.</div>`;
+    const note = m.flipped ? '<div class="note">The faces of this model pointed inwards. SplitForge turned them the right way round.</div>' : '';
     $('mi-stats').innerHTML =
       `${m.triCount.toLocaleString()} triangles<br>` +
       `${fmt(b.size[0])} × ${fmt(b.size[1])} × ${fmt(b.size[2])} mm<br>` +
-      `${fmt(Math.abs(m.volume) / 1000)} cm³` + warn;
+      `${fmt(Math.abs(m.volume) / 1000)} cm³` + warn + note;
     $('sb-tris').textContent = m.triCount.toLocaleString();
     $('sb-size').textContent = `${fmt(b.size[0], 0)}×${fmt(b.size[1], 0)}×${fmt(b.size[2], 0)} mm`;
   }
@@ -140,11 +141,13 @@ const App = (() => {
     if (fromPct) mm.value = (b.min[a] + b.size[a] * num('cut-pct') / 100).toFixed(2);
     else {
       const v = Math.min(b.max[a], Math.max(b.min[a], num('cut-mm')));
-      if (Number.isFinite(v)) {
+      if (!Number.isFinite(v)) mm.value = state.cutMm; // cleared: keep the previous cut
+      else if (b.size[a]) {
         mm.value = v.toFixed(2);
         $('cut-pct').value = ((v - b.min[a]) / b.size[a] * 100).toFixed(1);
       }
     }
+    state.cutMm = mm.value;
     $('cut-pct-v').textContent = fmt(num('cut-pct')) + '%';
   }
 
@@ -187,10 +190,13 @@ const App = (() => {
 
   const cap = s => s[0].toUpperCase() + s.slice(1);
 
+  let pending = false; // settings changed since the last rebuild
+
   function schedule() {
     syncLabels();
     if (!state.mesh) return;
     Renderer.setCut(state.axis, cutValue());
+    pending = true;
     $('sb-time').textContent = 'updating…';
     clearTimeout(timer);
     // Big models rebuild less eagerly while a slider is being dragged.
@@ -199,6 +205,7 @@ const App = (() => {
 
   function rebuild() {
     clearTimeout(timer);
+    pending = false;
     if (!state.mesh) return;
     const t0 = performance.now();
     const o = options();
@@ -206,15 +213,15 @@ const App = (() => {
       state.result = Split.split(state.mesh, o);
     } catch (err) {
       console.error(err);
+      state.result = null; // never export parts that don't match the settings
+      showParts();
+      $('sb-time').textContent = 'failed';
       toast('Split failed: ' + err.message, 'error');
       return;
     }
     state.opts = o;
     const r = state.result;
-    Renderer.setParts(r.pos, r.neg);
-    Renderer.setSection(r.axis, r.s, r.section.outlines, r.connectors, r.profiles.reach);
-    applyExplode();
-    updateOverhangs();
+    showParts();
     state.lastBuildMs = performance.now() - t0;
 
     const names = SIDE_NAMES[r.axis];
@@ -226,6 +233,16 @@ const App = (() => {
       : 'The plane does not cut the model.';
     renderConnectorList(names);
     if (!$('tab-analysis').hidden) renderAnalysis();
+  }
+
+  // Hands the current result to the 3D view.
+  function showParts() {
+    const r = state.result;
+    Renderer.setParts(r && r.pos, r && r.neg);
+    if (r) Renderer.setSection(r.axis, r.s, r.section.outlines, r.connectors, r.profiles.reach);
+    else Renderer.setSection(state.axis, cutValue(), [], [], 0);
+    applyExplode();
+    updateOverhangs();
   }
 
   function applyExplode() {
@@ -240,10 +257,10 @@ const App = (() => {
     if (r.section.open) notes.push(`<div class="warn">${r.section.open} gap${r.section.open > 1 ? 's' : ''} in the cut outline. The mesh is not closed here, so the cap may be incomplete.</div>`);
     if (r.skipped) notes.push(`<div class="warn">${r.skipped} connector${r.skipped > 1 ? 's' : ''} skipped: no spot with enough material. Try a smaller diameter or depth, a lower margin, or move the cut.</div>`);
     if (state.type !== 'none' && !r.connectors.length && !r.skipped && r.section.islands) notes.push('<div class="warn">No connectors fit this section.</div>');
-    if (r.kinds.pos === 'stud' || r.kinds.neg === 'stud') {
+    if (r.connectors.length && (r.kinds.pos === 'stud' || r.kinds.neg === 'stud')) {
       const studs = r.kinds.pos === 'stud' ? names.pos : names.neg;
       notes.push(`<div class="note">Pegs on the <b>${studs}</b> part, sockets in the other.</div>`);
-    } else if (state.type === 'dowel' && r.connectors.length) {
+    } else if (r.connectors.length && state.type === 'dowel') {
       notes.push(`<div class="note">Print ${r.connectors.length} pin${r.connectors.length > 1 ? 's' : ''} (⌀${fmt(r.profiles.r * 2, 2)} × ${fmt(state.opts.depth * 2)} mm). They're in the Export tab.</div>`);
     }
     if (state.type === 'none') { list.innerHTML = '<div class="empty-msg">Connectors are turned off.</div>'; $('conn-notes').innerHTML = ''; return; }
@@ -259,12 +276,15 @@ const App = (() => {
 
   // ---------- analysis ----------
 
+  function printRotation(side) {
+    const r = state.result;
+    return state.orient ? Split.printRotation(r.axis, side, r.kinds[side]) : [1, 0, 0, 0, 1, 0, 0, 0, 1];
+  }
+
   function updateOverhangs() {
     const r = state.result;
     if (!state.overhangs || !r) { Renderer.setOverhangs(null, null); return; }
-    const I = [1, 0, 0, 0, 1, 0, 0, 0, 1];
-    const rot = side => state.orient ? Split.printRotation(r.axis, side, r.kinds[side]) : I;
-    r.over = { pos: Split.overhangs(r.pos, rot('pos')), neg: Split.overhangs(r.neg, rot('neg')) };
+    r.over = { pos: Split.overhangs(r.pos, printRotation('pos')), neg: Split.overhangs(r.neg, printRotation('neg')) };
     Renderer.setOverhangs(r.over.pos.tris, r.over.neg.tris);
   }
 
@@ -281,10 +301,11 @@ const App = (() => {
       row('Holes', holes) +
       row('Outline gaps', r.section.open ? `<span class="bad">${r.section.open}</span>` : '<span class="good">none</span>');
     for (const side of ['pos', 'neg']) {
-      const soup = r[side];
+      const soup = r[side], size = Split.printSize(soup, printRotation(side));
       html += `<div class="section-label">${cap(names[side])} part</div>` +
         row('Triangles', (soup.length / 9).toLocaleString()) +
-        row('Volume', `${fmt(Math.abs(Split.volume(soup)) / 1000, 2)} cm³`);
+        row('Volume', `${fmt(Math.abs(Split.volume(soup)) / 1000, 2)} cm³`) +
+        row(state.orient ? 'Size on the bed' : 'Size', `${size.map(v => fmt(v)).join(' × ')} mm`);
       if (state.overhangs && r.over) html += row('Overhang area', `${fmt(r.over[side].area)} mm²`);
     }
     html += '<div class="section-label">Mesh check</div>' +
@@ -297,6 +318,7 @@ const App = (() => {
     const r = state.result;
     $('mesh-check').textContent = 'Checking…';
     setTimeout(() => {
+      if (state.result !== r || !$('mesh-check')) return; // rebuilt in the meantime
       const names = SIDE_NAMES[r.axis];
       $('mesh-check').innerHTML = ['pos', 'neg'].map(side => {
         const e = Split.prepare(r[side]).edges;
@@ -308,6 +330,7 @@ const App = (() => {
   // ---------- export ----------
 
   function doExport(kind) {
+    if (pending) rebuild(); // a change made just before the click must be in the file
     if (!state.result) { toast('Load a model first.', 'error'); return; }
     const st = { name: state.name, result: state.result, opts: state.opts, orient: state.orient, bounds: state.mesh.bounds };
     let preview;
@@ -338,8 +361,9 @@ const App = (() => {
   }
 
   function init() {
-    if (!Renderer.init($('cv'), $('gizmo'))) {
-      $('empty-state').innerHTML = '<p>WebGL2 is not available in this browser, so the 3D view cannot be shown.</p>';
+    if (!Renderer.init($('cv'), $('gizmo'), () => { Renderer.setModel(state.mesh && state.mesh.bounds, true); showParts(); })) {
+      $('empty-state').querySelector('p').textContent = 'WebGL2 is not available in this browser, so the 3D view cannot be shown. Splitting and exporting still work.';
+      $('no-view').hidden = false;
     }
     applyTheme(readTheme());
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncViewportColors);

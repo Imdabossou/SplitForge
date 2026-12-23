@@ -30,6 +30,9 @@ Connectors go inside the actual cut outline, clear of holes and edges, and each 
 - If connectors are skipped, the cut is too thin for the socket. Use a shallower or narrower connector, a smaller edge margin, or move the cut.
 - **Dowel** mode lets both parts print cut face down, which gives the flattest mating surfaces.
 - The model should be watertight. SplitForge warns you if it isn't, because a mesh with holes can leave gaps in the cut face.
+- A model whose faces point inwards is turned the right way round when it loads.
+- Bodies that overlap in one STL are each cut and capped. Connectors stay out of the overlap, where the other body would fill the socket.
+- The **Analysis** tab shows how big each part is on the print bed.
 - Light, dark and automatic themes are in the top bar.
 
 ## Exports

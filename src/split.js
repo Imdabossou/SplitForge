@@ -39,41 +39,23 @@ const Split = (() => {
     return inside;
   }
 
-  function distToPoly(xy, x, y) {
-    let best = Infinity;
-    for (let i = 0, j = xy.length - 2; i < xy.length; j = i, i += 2) {
-      const ax = xy[j], ay = xy[j + 1], bx = xy[i], by = xy[i + 1];
-      const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
-      const t = l2 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l2)) : 0;
-      const ex = ax + t * dx - x, ey = ay + t * dy - y;
-      const d = ex * ex + ey * ey;
-      if (d < best) best = d;
-    }
-    return Math.sqrt(best);
-  }
-
   function inBox(b, x, y) { return x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]; }
 
   // ---------- mesh preparation ----------
 
   // Welds coincident vertices (0.1 µm grid), drops degenerate triangles and reports
-  // whether the result is a closed, consistently oriented surface.
+  // whether the result is a closed, consistently oriented surface. A closed mesh that is
+  // inside out (negative volume) is turned the right way round.
   function prepare(positions) {
-    const q = 1e4, map = new Map(), verts = [], ids = new Uint32Array(positions.length / 3);
-    for (let i = 0, k = 0; i < positions.length; i += 3, k++) {
-      const x = positions[i], y = positions[i + 1], z = positions[i + 2];
-      const key = Math.round(x * q) + ',' + Math.round(y * q) + ',' + Math.round(z * q);
-      let id = map.get(key);
-      if (id === undefined) { id = verts.length / 3; map.set(key, id); verts.push(x, y, z); }
-      ids[k] = id;
-    }
-    const tris = [];
+    const { verts: v, ids } = weld(positions);
+    const t = new Uint32Array(ids.length);
+    let n = 0;
     for (let k = 0; k < ids.length; k += 3) {
       const a = ids[k], b = ids[k + 1], c = ids[k + 2];
-      if (a !== b && b !== c && a !== c) tris.push(a, b, c);
+      if (a !== b && b !== c && a !== c) { t[n++] = a; t[n++] = b; t[n++] = c; }
     }
-    if (!tris.length) throw new Error('Model has no usable triangles');
-    const v = Float64Array.from(verts);
+    if (!n) throw new Error('Model has no usable triangles');
+    const tris = t.slice(0, n);
     const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
     for (let i = 0; i < v.length; i += 3) for (let k = 0; k < 3; k++) {
       if (v[i + k] < min[k]) min[k] = v[i + k];
@@ -81,28 +63,72 @@ const Split = (() => {
     }
     const size = [0, 1, 2].map(k => max[k] - min[k]);
     const center = [0, 1, 2].map(k => (max[k] + min[k]) / 2);
-    const t = Uint32Array.from(tris);
+    const edges = edgeReport(tris);
+    let vol = volumeIndexed(v, tris);
+    const flipped = edges.watertight && vol < 0;
+    if (flipped) {
+      for (let i = 0; i < n; i += 3) { const b = tris[i + 1]; tris[i + 1] = tris[i + 2]; tris[i + 2] = b; }
+      vol = -vol;
+    }
     return {
-      verts: v, tris: t, vertCount: v.length / 3, triCount: t.length / 3,
-      bounds: { min, max, size, center },
-      edges: edgeReport(t, v.length / 3),
-      volume: volumeIndexed(v, t),
+      verts: v, tris, vertCount: v.length / 3, triCount: n / 3,
+      bounds: { min, max, size, center }, edges, volume: vol, flipped,
     };
+  }
+
+  // Open-addressing hash tables on typed arrays: several times faster than Map on
+  // million-triangle models, and without Map's limit of about 16.7 million entries.
+  function tableSize(n) { return 2 ** Math.ceil(Math.log2(Math.max(16, n * 1.5))); }
+
+  function mix(h) {
+    h = Math.imul(h ^ (h >>> 16), 0x45d9f3b);
+    h = Math.imul(h ^ (h >>> 16), 0x45d9f3b);
+    return h ^ (h >>> 16);
+  }
+
+  function weld(positions) {
+    const q = 1e4, n = positions.length / 3, size = tableSize(n), mask = size - 1;
+    const table = new Uint32Array(size); // vertex id + 1, 0 = free
+    const ids = new Uint32Array(n), verts = new Float64Array(n * 3), grid = new Float64Array(n * 3);
+    let count = 0;
+    for (let k = 0; k < n; k++) {
+      const x = positions[k * 3], y = positions[k * 3 + 1], z = positions[k * 3 + 2];
+      const gx = Math.round(x * q), gy = Math.round(y * q), gz = Math.round(z * q);
+      let h = mix(mix(mix(gx | 0) + gy | 0) + gz | 0) & mask;
+      for (;;) {
+        const id = table[h];
+        if (!id) {
+          verts[count * 3] = x; verts[count * 3 + 1] = y; verts[count * 3 + 2] = z;
+          grid[count * 3] = gx; grid[count * 3 + 1] = gy; grid[count * 3 + 2] = gz;
+          ids[k] = count;
+          table[h] = ++count;
+          break;
+        }
+        const g = (id - 1) * 3;
+        if (grid[g] === gx && grid[g + 1] === gy && grid[g + 2] === gz) { ids[k] = id - 1; break; }
+        h = (h + 1) & mask;
+      }
+    }
+    return { verts: verts.slice(0, count * 3), ids };
   }
 
   // open: edges used by one triangle; bad: edges shared by >2 triangles or by two
   // triangles with the same direction (inconsistent winding).
-  function edgeReport(tris, vertCount) {
-    const m = new Map();
+  function edgeReport(tris) {
+    const size = tableSize(tris.length), mask = size - 1;
+    const lo = new Uint32Array(size), hi = new Uint32Array(size);
+    const fwd = new Uint32Array(size), rev = new Uint32Array(size);
     for (let i = 0; i < tris.length; i += 3) for (let e = 0; e < 3; e++) {
-      const a = tris[i + e], b = tris[i + (e + 1) % 3];
-      const key = a < b ? a * vertCount + b : b * vertCount + a;
-      m.set(key, (m.get(key) || 0) + (a < b ? 1 : 1024));
+      const a = tris[i + e], b = tris[i + (e + 1) % 3], l = Math.min(a, b), m = Math.max(a, b);
+      let h = mix(mix(l) + m | 0) & mask;
+      while (fwd[h] + rev[h] && (lo[h] !== l || hi[h] !== m)) h = (h + 1) & mask;
+      lo[h] = l; hi[h] = m;
+      if (a < b) fwd[h]++; else rev[h]++;
     }
     let open = 0, bad = 0;
-    for (const c of m.values()) {
-      const f = c % 1024, r = Math.floor(c / 1024);
-      if (f === 1 && r === 1) continue;
+    for (let h = 0; h < size; h++) {
+      const f = fwd[h], r = rev[h];
+      if (f + r === 0 || (f === 1 && r === 1)) continue;
       if (f + r === 1) open++; else bad++;
     }
     return { open, bad, watertight: open === 0 && bad === 0 };
@@ -291,35 +317,38 @@ const Split = (() => {
       let area = 0;
       for (let i = 0, j = xy.length - 2; i < xy.length; j = i, i += 2) area += xy[j] * xy[i + 1] - xy[i] * xy[j + 1];
       if (Math.abs(area / 2) < 1e-9) continue;
-      out.push({ ids, xy, box, area: Math.abs(area / 2) });
+      out.push({ ids, xy, box, area: Math.abs(area / 2), sign: Math.sign(area) });
     }
     return { loops: out, open: chains.length };
   }
 
-  // Groups loops into islands (an outer boundary plus its holes). Uses nesting depth,
-  // not winding, so models with flipped normals still cap correctly.
+  // Groups loops into islands (an outer boundary plus its holes). A loop inside another
+  // is a hole if it runs the opposite way round, and a separate body if it runs the same
+  // way (overlapping bodies in one STL), which gets its own cap.
   function buildIslands(loops) {
-    const depth = loops.map(() => 0), parent = loops.map(() => -1);
-    loops.forEach((L, i) => {
-      const x = L.xy[0], y = L.xy[1];
-      loops.forEach((M, j) => {
-        if (i === j || !inBox(M.box, x, y) || !pointInPoly(M.xy, x, y)) return;
-        depth[i]++;
-        if (parent[i] < 0 || M.area < loops[parent[i]].area) parent[i] = j;
-      });
-    });
-    const islands = [], byLoop = new Map();
-    loops.forEach((L, i) => {
-      if (depth[i] % 2) return;
-      byLoop.set(i, islands.length);
-      islands.push({ outer: L, holes: [], area: L.area });
-    });
-    loops.forEach((L, i) => {
-      if (!(depth[i] % 2)) return;
-      const isl = islands[byLoop.get(parent[i])];
-      if (!isl) return;
-      isl.holes.push(L);
-      isl.area -= L.area;
+    const islands = [], islandOf = new Map();
+    const order = loops.map((_, i) => i).sort((i, j) => loops[j].area - loops[i].area);
+    const isHoleOf = new Map(); // hole loop → outer loop it belongs to
+    order.forEach((i, rank) => {
+      const L = loops[i], x = L.xy[0], y = L.xy[1];
+      // Walk the enclosing loops from the outside in; `open` holds the bodies we are in.
+      const open = [];
+      for (let k = 0; k < rank; k++) {
+        const j = order[k], M = loops[j];
+        if (!inBox(M.box, x, y) || !pointInPoly(M.xy, x, y)) continue;
+        if (isHoleOf.has(j)) { const at = open.lastIndexOf(isHoleOf.get(j)); if (at >= 0) open.splice(at, 1); }
+        else open.push(j);
+      }
+      const parent = open[open.length - 1];
+      if (parent !== undefined && L.sign !== loops[parent].sign) {
+        isHoleOf.set(i, parent);
+        const isl = islands[islandOf.get(parent)];
+        isl.holes.push(L);
+        isl.area -= L.area;
+      } else {
+        islandOf.set(i, islands.length);
+        islands.push({ outer: L, holes: [], area: L.area, nested: parent !== undefined });
+      }
     });
     for (const isl of islands) {
       // Area centroid, used for the "center" pattern.
@@ -360,24 +389,63 @@ const Split = (() => {
     }
   }
 
+  // Row-bucketed index of every outline edge, so the placement search only looks at edges
+  // near the point instead of the whole section.
+  function sectionIndex(islands, clear) {
+    const E = [], owner = [];
+    let lo = Infinity, hi = -Infinity;
+    islands.forEach((isl, ii) => {
+      for (const { xy, box } of [isl.outer, ...isl.holes]) {
+        lo = Math.min(lo, box[1]); hi = Math.max(hi, box[3]);
+        for (let i = 0, j = xy.length - 2; i < xy.length; j = i, i += 2) { E.push(xy[j], xy[j + 1], xy[i], xy[i + 1]); owner.push(ii); }
+      }
+    });
+    const N = Math.max(1, Math.min(512, owner.length)), dv = (hi - lo) / N || 1;
+    const row = y => Math.max(0, Math.min(N - 1, Math.floor((y - lo) / dv)));
+    const rows = Array.from({ length: N }, () => []);
+    for (let e = 0; e < owner.length; e++) {
+      const y0 = Math.min(E[e * 4 + 1], E[e * 4 + 3]) - clear, y1 = Math.max(E[e * 4 + 1], E[e * 4 + 3]) + clear;
+      for (let r = row(y0); r <= row(y1); r++) rows[r].push(e);
+    }
+    const c2 = Math.max(0, clear - 1e-6) ** 2; // tolerance for spots exactly at the limit
+    const odd = new Uint8Array(islands.length);
+    // True if (x, y) is in the material of island ii and of no other island, and at least
+    // `clear` away from every outline.
+    return (ii, x, y) => {
+      if (y < lo || y > hi) return false;
+      const near = rows[row(y)];
+      odd.fill(0);
+      let inside = 0;
+      for (const e of near) {
+        const ax = E[e * 4], ay = E[e * 4 + 1], bx = E[e * 4 + 2], by = E[e * 4 + 3];
+        const dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+        const t = l2 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / l2)) : 0;
+        if ((ax + t * dx - x) ** 2 + (ay + t * dy - y) ** 2 < c2) return false;
+        if ((ay > y) !== (by > y) && x < dx * (y - ay) / dy + ax) inside += (odd[owner[e]] ^= 1) ? 1 : -1;
+      }
+      return inside === 1 && odd[ii] === 1;
+    };
+  }
+
   // Places connectors per island, nudging each pattern point to the nearest spot that
   // is inside material, clear of every edge and deep enough for its socket.
   function placeConnectors(islands, o, depthOk) {
     const clear = o.reach + o.margin, minSpacing = 2 * o.reach + o.margin;
-    const placed = [];
+    const placed = [], index = sectionIndex(islands, clear);
     let skipped = 0;
     islands.forEach((isl, ii) => {
-      const loops = [isl.outer, ...isl.holes];
-      const fits = (x, y) => inBox(isl.outer.box, x, y) && pointInPoly(isl.outer.xy, x, y) &&
-        !isl.holes.some(h => inBox(h.box, x, y) && pointInPoly(h.xy, x, y)) &&
-        loops.every(L => distToPoly(L.xy, x, y) >= clear) &&
-        placed.every(p => Math.hypot(p.u - x, p.v - y) >= minSpacing);
-      const ok = (x, y) => fits(x, y) && depthOk(x, y);
+      if (isl.nested) return; // already solid inside another body, which gets the connectors
       const b = isl.outer.box;
+      const ok = (x, y) => inBox(b, x, y) &&
+        placed.every(p => Math.hypot(p.u - x, p.v - y) >= minSpacing - 1e-6) &&
+        index(ii, x, y) && depthOk(x, y);
       const cands = [];
       for (const c of patternPoints(o.pattern, o.grid, [b[0] + clear, b[1] + clear, b[2] - clear, b[3] - clear], isl.centroid))
         if (cands.every(q => Math.hypot(q[0] - c[0], q[1] - c[1]) >= minSpacing * 0.5)) cands.push(c);
-      const step = Math.max(o.reach * 0.5, 0.5), maxR = Math.max(b[2] - b[0], b[3] - b[1]);
+      const step = Math.max(o.reach * 0.5, 0.5);
+      // Far enough to sweep the whole island. Once such a sweep finds nothing the island
+      // is full, so later points only get a short local search.
+      let maxR = Math.hypot(b[2] - b[0], b[3] - b[1]);
       for (const [cx, cy] of cands) {
         let found = ok(cx, cy) ? [cx, cy] : null;
         for (let r = step; !found && r <= maxR; r += step) {
@@ -392,7 +460,7 @@ const Split = (() => {
           found = best;
         }
         if (found) placed.push({ u: found[0], v: found[1], island: ii });
-        else skipped++;
+        else { skipped++; maxR = Math.min(maxR, 4 * o.reach); }
       }
     });
     return { placed, skipped };
@@ -513,14 +581,14 @@ const Split = (() => {
     if (o.type !== 'none' && islands.length) {
       const need = P.socketDepth + FLOOR;
       const sides = ['pos', 'neg'].filter(k => kinds[k] === 'socket');
-      const depthOk = (u, v) => {
-        for (let k = 0; k <= 8; k++) {
-          const x = k ? u + P.reach * Math.cos(k * Math.PI / 4) : u;
-          const y = k ? v + P.reach * Math.sin(k * Math.PI / 4) : v;
-          for (const side of sides) if (materialDepth(mesh, o.axis, s, x, y, into[side]) < need) return false;
-        }
-        return true;
-      };
+      // Probe the axis, halfway out, and a ring just outside the socket, so sloping walls
+      // keep some thickness around it.
+      const wall = 0.9 * Math.min(o.margin, FLOOR);
+      const probes = [[0, 0]];
+      for (const [r, n] of [[P.reach / 2, 8], [P.reach + wall, 16]])
+        for (let k = 0; k < n; k++) probes.push([r * Math.cos(2 * Math.PI * k / n), r * Math.sin(2 * Math.PI * k / n)]);
+      const depthOk = (u, v) => probes.every(([du, dv]) =>
+        sides.every(side => materialDepth(mesh, o.axis, s, u + du, v + dv, into[side]) >= need));
       ({ placed, skipped } = placeConnectors(islands, { pattern: o.pattern, grid: o.grid, reach: P.reach, margin: o.margin }, depthOk));
     }
 
@@ -602,6 +670,17 @@ const Split = (() => {
     return out;
   }
 
+  // Size of a soup along each axis after rotating it for printing.
+  function printSize(soup, M) {
+    const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < soup.length; i += 3) for (let k = 0; k < 3; k++) {
+      const w = M[k * 3] * soup[i] + M[k * 3 + 1] * soup[i + 1] + M[k * 3 + 2] * soup[i + 2];
+      if (w < min[k]) min[k] = w;
+      if (w > max[k]) max[k] = w;
+    }
+    return max.map((v, k) => soup.length ? v - min[k] : 0);
+  }
+
   // Faces steeper than `angle` from vertical that face downward in the given
   // orientation, ignoring faces resting on the bed. Returns the area and the matching
   // triangles in the soup's own coordinates for highlighting.
@@ -629,7 +708,7 @@ const Split = (() => {
   }
 
   return {
-    AXES, PLANE, prepare, split, edgeReport, volume, printRotation, placeOnBed, overhangs,
+    AXES, PLANE, prepare, split, edgeReport, volume, printRotation, placeOnBed, printSize, overhangs,
     materialDepth, constants: { SEGMENTS, FLOOR, SOCKET_GAP, SNAP_INTERFERENCE },
   };
 })();

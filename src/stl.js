@@ -30,7 +30,7 @@ const STL = (() => {
   }
 
   function parseASCII(text) {
-    const re = /vertex\s+(\S+)\s+(\S+)\s+(\S+)/g;
+    const re = /\bvertex\s+(\S+)\s+(\S+)\s+(\S+)/gi;
     const nums = [];
     let m;
     while ((m = re.exec(text))) nums.push(+m[1], +m[2], +m[3]);

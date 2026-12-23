@@ -7,11 +7,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-// Load the browser scripts into one context, the same way index.html does.
-const ctx = vm.createContext({ console, TextDecoder, TextEncoder });
-for (const f of ['vendor/earcut.js', 'stl.js', 'split.js', 'sample.js'])
-  vm.runInContext(fs.readFileSync(path.join(__dirname, '../src', f), 'utf8'), ctx, { filename: f });
-const { Split, STL, Sample } = vm.runInContext('({ Split, STL, Sample })', ctx);
+// Load the browser scripts into one global scope, the same way index.html does. (Not a
+// separate vm context: global lookups such as Math are many times slower in there.)
+for (const f of ['vendor/earcut.js', 'stl.js', 'split.js', 'sample.js', 'exporters.js'])
+  vm.runInThisContext(fs.readFileSync(path.join(__dirname, '../src', f), 'utf8'), { filename: f });
+const { Split, STL, Sample, Exporters } = vm.runInThisContext('({ Split, STL, Sample, Exporters })');
 
 function sphere(r, rings = 24, segs = 32) {
   const out = [];
@@ -201,4 +201,103 @@ test('overhangs: a sphere has its lower cap flagged, a box has none', () => {
   const I = [1, 0, 0, 0, 1, 0, 0, 0, 1];
   assert.ok(Split.overhangs(sphere(20), I).area > 100);
   assert.equal(Split.overhangs(box(10, 10, 10), I).area, 0);
+});
+
+// ---------- awkward but common input ----------
+
+const moved = (soup, x, y, z) => soup.map((v, i) => v + [x, y, z][i % 3]);
+const join = (...soups) => Float32Array.from(soups.flatMap(s => Array.from(s)));
+
+function insideOut(soup) {
+  const out = soup.slice();
+  for (let i = 0; i < soup.length; i += 9) for (let k = 0; k < 3; k++) { out[i + 3 + k] = soup[i + 6 + k]; out[i + 6 + k] = soup[i + 3 + k]; }
+  return out;
+}
+
+// A tapered cylinder, standing on z = 0.
+function frustum(r0, r1, h, n = 96) {
+  const out = [], P = (r, i, z) => [r * Math.cos(2 * Math.PI * i / n), r * Math.sin(2 * Math.PI * i / n), z];
+  for (let i = 0; i < n; i++) {
+    const a = P(r0, i, 0), b = P(r0, (i + 1) % n, 0), c = P(r1, (i + 1) % n, h), d = P(r1, i, h);
+    out.push(...a, ...b, ...c, ...a, ...c, ...d, 0, 0, 0, ...b, ...a, 0, 0, h, ...d, ...c);
+  }
+  return new Float32Array(out);
+}
+
+test('an inside-out model is turned round and splits into solids', () => {
+  for (const type of ['none', 'peg', 'dowel']) {
+    const { mesh, res } = run(insideOut(box(60, 50, 70)), { axis: 'z', type });
+    assert.ok(mesh.flipped); assert.ok(mesh.volume > 0);
+    assertSolid(res.pos, `${type} pos`); assertSolid(res.neg, `${type} neg`);
+  }
+  assert.equal(Split.prepare(box(10, 10, 10)).flipped, false);
+});
+
+test('a cavity is a hole, a body inside another body is not', () => {
+  const outer = box(80, 70, 70), inner = moved(box(30, 30, 50), 0, 0, 10);
+  const hollow = run(join(outer, insideOut(inner)), { axis: 'z' }).res;
+  assert.deepEqual([hollow.section.islands, hollow.section.loops], [1, 2]);
+  const nested = run(join(outer, inner), { axis: 'z' }).res;
+  assert.deepEqual([nested.section.islands, nested.section.loops], [2, 2]);
+  // A cavity inside the nested body belongs to that body.
+  const deep = run(join(outer, inner, insideOut(moved(box(10, 10, 30), 0, 0, 20))), { axis: 'z' }).res;
+  assert.deepEqual([deep.section.islands, deep.section.loops], [2, 3]);
+  for (const [name, r] of Object.entries({ hollow, nested, deep })) {
+    assertSolid(r.pos, `${name} pos`); assertSolid(r.neg, `${name} neg`);
+    assert.equal(r.connectors.length, 4, name);
+    assert.equal(r.skipped, 0, name);
+    for (const c of r.connectors) assert.ok(Math.max(Math.abs(c.u), Math.abs(c.v)) > 15 + 2.7, `${name}: clear of the inner body`);
+  }
+});
+
+test('overlapping bodies: no socket where the other body would fill it', () => {
+  const { res } = run(join(box(60, 60, 70), moved(box(60, 60, 70), 40, 5, 3)), { axis: 'z' });
+  assertSolid(res.pos, 'pos'); assertSolid(res.neg, 'neg');
+  assert.ok(res.connectors.length >= 4);
+  // The bodies overlap for 10 < u < 30, -25 < v < 30.
+  for (const c of res.connectors) assert.ok(c.u < 10 - 2.7 || c.u > 30 + 2.7 || c.v < -25 - 2.7 || c.v > 30 + 2.7, `${c.u}, ${c.v}`);
+});
+
+test('a spot exactly at the edge margin is used', () => {
+  // A 10 mm wall with clear = 5 leaves exactly one line for connectors.
+  const { res } = run(join(box(60, 50, 70), insideOut(moved(box(40, 30, 50), 0, 0, 10))), { axis: 'z', diameter: 6, margin: 1.8 });
+  assert.equal(res.connectors.length, 4);
+  assert.equal(res.skipped, 0);
+});
+
+test('sloping walls keep their thickness around the socket', () => {
+  for (const diameter of [6, 12, 20]) for (const margin of [1, 2]) for (const r1 of [5, 10, 20, 30]) {
+    const { res } = run(frustum(50, r1, 60), { axis: 'z', offset: 20, diameter, depth: 10, margin });
+    const top = 20 + res.profiles.socketDepth;
+    for (const c of res.connectors) {
+      const wall = 50 + (r1 - 50) * top / 60 - Math.hypot(c.u, c.v) - res.profiles.R;
+      assert.ok(wall > 0.5, `⌀${diameter}, margin ${margin}, r1 ${r1}: wall ${wall}`);
+    }
+  }
+});
+
+test('a detailed outline with no room for connectors is quick', () => {
+  const tube = Sample.extrude(Sample.circle(0, 0, 100, 2000), [Sample.circle(0, 0, 95, 2000)], 60);
+  const t0 = Date.now();
+  const { res } = run(tube, { axis: 'z', pattern: 'grid', grid: 6 });
+  assert.equal(res.connectors.length, 0);
+  assert.ok(Date.now() - t0 < 5000, `${Date.now() - t0} ms`); // used to take most of a minute
+});
+
+test('upper-case ASCII STL', () => {
+  const s = 'SOLID A\nFACET NORMAL 0 0 1\nOUTER LOOP\nVERTEX 0 0 0\nVERTEX 1 0 0\nVERTEX 0 1 0\nENDLOOP\nENDFACET\nENDSOLID A\n';
+  assert.deepEqual(Array.from(STL.parse(new TextEncoder().encode(s).buffer)), [0, 0, 0, 1, 0, 0, 0, 1, 0]);
+});
+
+test('print size follows the print orientation', () => {
+  const { res } = run(box(60, 50, 70), { axis: 'x', type: 'none' });
+  const size = Split.printSize(res.pos, Split.printRotation('x', 'pos', null));
+  [70, 50, 30].forEach((v, i) => near(size[i], v, 1e-2, 'size'));
+});
+
+test('OpenSCAD export quotes awkward file names', () => {
+  const { mesh, res } = run(box(60, 50, 70), { axis: 'z' });
+  const scad = Exporters.scad({ name: 'a "b" \\ c\nd.stl', result: res, opts: defaults, bounds: mesh.bounds });
+  assert.ok(scad.includes('model = "a \\"b\\" \\\\ c d.stl";'), scad.slice(0, 300));
+  assert.ok(scad.startsWith('// SplitForge — parametric split of a "b" \\ c d.stl\n'));
 });

@@ -22,9 +22,11 @@ Static browser tool that cuts an STL on an axis plane, caps both faces and adds 
 - Z is up. The "pos" part is the side with the larger axis coordinate.
 - Pegs go on the "neg" (bottom) part by default. Print orientation puts peg parts cut face up and everything else cut face down.
 - Placement works per island (each separate piece of the cut). A connector is skipped if there's no room for the socket depth plus a 0.8 mm floor.
+- A loop inside another is a hole only if it winds the opposite way. The same way round means an overlapping body, which gets its own cap.
 - Every exported part must be watertight. The tests check this with a welded edge check; don't weaken it.
 
 ## Traps
 
-- OpenSCAD isn't part of the test setup, so the `.scad` export hasn't been compile-tested. Check it by hand if you change it.
+- OpenSCAD isn't part of the test setup. If you change the `.scad` export, render both parts of each connector type by hand (the `openscad/openscad` Docker image works) and compare their volumes with `Split.volume`.
+- Load the `src/` scripts with `vm.runInThisContext`, not a separate `vm` context, which makes `Math` calls many times slower and timings meaningless.
 - UI testing needs a browser with WebGL2. Headless Chromium works with SwiftShader.

@@ -126,6 +126,8 @@ input[type=number] { width: 84px; padding: 4px 6px; border: 1px solid var(--bord
 #statusbar { position: absolute; bottom: 0; left: 0; right: 0; height: 24px; background: var(--bg2); display: flex; align-items: center; padding: 0 12px; gap: 16px; font-size: 10px; color: var(--text3); border-top: 1px solid var(--border); overflow: hidden; white-space: nowrap; }
 #statusbar b { color: var(--text2); font-weight: 500; }
 #empty-state { position: absolute; inset: 0 0 24px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; text-align: center; padding: 24px; color: var(--text2); line-height: 1.7; }
+#no-view { position: absolute; inset: 0 0 24px; display: flex; align-items: center; justify-content: center; padding: 24px; text-align: center; font-size: 12px; color: var(--text2); background: var(--vp-bg); }
+#empty-state { background: var(--vp-bg); }
 #empty-state h2 { font-family: var(--font-display); font-size: 22px; font-weight: 700; color: var(--text); letter-spacing: -0.02em; }
 #empty-state p { max-width: 380px; font-size: 12px; }
 body.dragging #viewport::after { content: 'Drop STL to load'; position: absolute; inset: 8px; border: 2px dashed var(--accent); border-radius: 8px; display: flex; align-items: center; justify-content: center; font-family: var(--font-display); font-size: 20px; color: var(--accent); background: var(--overlay); pointer-events: none; }
@@ -299,6 +301,7 @@ body.dragging #viewport::after { content: 'Drop STL to load'; position: absolute
       <canvas id="cv" aria-label="3D view of the split model"></canvas>
       <canvas id="gizmo" aria-hidden="true"></canvas>
       <div class="vp-hint">Drag: rotate · Right drag / Shift: pan · Scroll: zoom · Double-click: reset</div>
+      <div id="no-view" hidden>No 3D view: WebGL2 is not available in this browser.</div>
       <div id="empty-state">
         <h2>Split a model into printable parts</h2>
         <p>Drop an STL file here. SplitForge cuts it along a plane, caps both faces and adds pegs, snap-fits or dowel holes so the parts line up when you glue or press them together. Everything stays in your browser.</p>

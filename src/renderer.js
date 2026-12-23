@@ -4,7 +4,7 @@
 const Renderer = (() => {
 
   let gl, canvas, gizmo, progLit, progFlat;
-  let frame = 0;
+  let frame = 0, lost = false;
   const parts = { pos: null, neg: null };
   const over = { pos: null, neg: null };
   let gridBuf = null, sectionBuf = null;
@@ -140,6 +140,7 @@ const Renderer = (() => {
   }
 
   function upload(old, data) {
+    if (!gl) return null;
     if (old) gl.deleteBuffer(old.buf);
     if (!data || !data.length) return null;
     const buf = gl.createBuffer();
@@ -223,6 +224,7 @@ const Renderer = (() => {
 
   function draw() {
     frame = 0;
+    if (lost) return;
     resize();
     gl.clearColor(...colors.bg, 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
@@ -316,7 +318,7 @@ const Renderer = (() => {
       } else if (pointers.size === 2) {
         const [a, b] = [...pointers.values()];
         const d = Math.hypot(a.x - b.x, a.y - b.y), mid = [(a.x + b.x) / 2, (a.y + b.y) / 2];
-        if (last) { zoom(last.d / d); pan(mid[0] - last.mid[0], mid[1] - last.mid[1]); }
+        if (last && d > 0) { zoom(last.d / d); pan(mid[0] - last.mid[0], mid[1] - last.mid[1]); }
         last = { d, mid };
       }
     });
@@ -350,23 +352,37 @@ const Renderer = (() => {
 
   // ---------- public API ----------
 
-  function init(cv, gz) {
-    canvas = cv; gizmo = gz;
-    gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
-    if (!gl) return false;
+  function setupGL() {
     progLit = program(litVS, litFS);
     progFlat = program(flatVS, flatFS);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  }
+
+  // onRestore is called when the browser gives back a lost WebGL context (common on
+  // phones after switching apps); everything on the GPU has to be sent again.
+  function init(cv, gz, onRestore) {
+    canvas = cv; gizmo = gz;
+    gl = canvas.getContext('webgl2', { antialias: true, alpha: false });
+    if (!gl) return false;
+    setupGL();
+    canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); lost = true; });
+    canvas.addEventListener('webglcontextrestored', () => {
+      lost = false;
+      parts.pos = parts.neg = over.pos = over.neg = gridBuf = sectionBuf = planeBuf = null;
+      setupGL();
+      onRestore();
+      requestRender();
+    });
     setupInput();
     requestRender();
     return true;
   }
 
-  function setModel(b) {
+  function setModel(b, keepView = false) {
     bounds = b;
     buildGrid();
-    resetView();
+    if (!keepView) resetView();
   }
 
   function setParts(pos, neg) {
